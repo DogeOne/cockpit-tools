@@ -1,0 +1,189 @@
+name: "🪟 Personal Windows Combined Build"
+
+on:
+  push:
+    branches:
+      - "release/personal-windows"
+  workflow_dispatch:
+
+concurrency:
+  group: personal-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-rust-linux:
+    name: "🧪 Combined Rust Tests (Ubuntu 22.04)"
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v5
+
+      - name: "🐧 Install Linux build dependencies"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libssl-dev libnm-dev patchelf
+
+      - name: "🦀 Set up Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: "💾 Host build cache"
+        uses: ./.github/actions/host-build-cache
+        with:
+          target: linux-x86_64
+
+      - name: "🟢 Set up Node.js"
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: "📦 Build minimal frontend dist for tauri::generate_context"
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run sync-version
+          npx vite build
+
+      - name: "🧪 Run Rust tests for staggered wakeup and Dubias fingerprint"
+        run: |
+          cargo test --locked --package cockpit-tools --lib -- \
+            codex_wakeup:: \
+            codex_pelican:: \
+            dubias_core:: \
+            --test-threads=2
+
+  build-windows-x64:
+    name: "🪟 Combined Windows x64 (NSIS + MSI + Portable)"
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v5
+
+      - name: "🦀 Set up Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: "💾 Host build cache"
+        uses: ./.github/actions/host-build-cache
+        with:
+          target: windows
+
+      - name: "🟢 Set up Node.js"
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: "📦 Install frontend dependencies"
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: "🧪 Verify locales, typecheck, TS tests and build frontend"
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run sync-version
+          node scripts/check_locales.cjs
+          npx tsc --noEmit
+          node scripts/run_node_tests.cjs \
+            src/services/codexWakeupService.test.ts \
+            src/components/codex/pelican/PelicanSetup.test.ts \
+            src/components/codex/pelican/pelicanFingerprint.test.ts
+          npx vite build
+
+      - name: "🏗️ Build Windows x64 installers (NSIS + MSI)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/tauri.cjs build --ci \
+            --target x86_64-pc-windows-msvc \
+            --bundles nsis,msi \
+            --config src-tauri/tauri.personal-build.conf.json
+
+      - name: "📦 Build Windows x64 portable archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          node scripts/release/build_windows_portable.cjs \
+            --version "${VERSION}" \
+            --release-dir "target/x86_64-pc-windows-msvc/release" \
+            --output-dir "portable-assets"
+          mkdir -p personal-windows-assets
+          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe personal-windows-assets/
+          cp target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi personal-windows-assets/
+          cp portable-assets/*.zip personal-windows-assets/
+          ls -lh personal-windows-assets
+
+      - name: "📤 Upload Windows x64 combined artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-tools-windows-x64-combined
+          retention-days: 14
+          if-no-files-found: error
+          path: personal-windows-assets
+
+  publish-release:
+    name: "🚀 Publish Public GitHub Release"
+    needs:
+      - test-rust-linux
+      - build-windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v5
+
+      - name: "📥 Download Windows x64 combined artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: cockpit-tools-windows-x64-combined
+          path: release-assets
+
+      - name: "🏷️ Create or update public GitHub Release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          TAG="v${VERSION}-custom"
+          TITLE="Cockpit Tools v${VERSION} (Custom: Staggered Wakeup + Dubias Fingerprint)"
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cd ..
+          cat > release-notes.md <<EOF
+          > 非官方个人构建版本，基于上游 \`jlcodes99/cockpit-tools\` \`v${VERSION}\`，合并了两项待合入的功能 PR（所有测试与构建均由 GitHub Actions 自动完成）。
+
+          ### 包含的增强功能
+          1. **Codex 锚点额度重置错峰依次唤醒**（上游 [PR #3853](https://github.com/jlcodes99/cockpit-tools/pull/3853) / Closes #3842）
+             - 1 号锚点账号额度重置并唤醒成功后，按设定间隔（默认 60 分钟）依次错峰唤醒后续账号。
+          2. **账号测智集成 Dubias 模型指纹与分词器检测**（上游 [PR #3856](https://github.com/jlcodes99/cockpit-tools/pull/3856)）
+             - 集成 \`Ikaleio/dubias\`（MIT）三轮随机数字概率指纹、可选图片挑战、Tokenizer 分词器探测、可选思考强度（默认不发送，可手动指定 \`none / minimal / low / medium / high / xhigh / max / ultra\`）及一键导出分享图。
+
+          ### 下载说明（Windows x64）
+          - **普通安装版（推荐）**：\`Cockpit Tools_${VERSION}_x64-setup.exe\`
+          - **便携绿色版（免安装解压即用）**：\`Cockpit.Tools_${VERSION}_x64-portable.zip\`
+          - **MSI 安装包**：\`Cockpit Tools_${VERSION}_x64_en-US.msi\`
+          - 校验文件：\`SHA256SUMS.txt\`
+
+          ---
+          Built from commit \`${GITHUB_SHA}\` on workflow run [#${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          EOF
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md --latest
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* --target "${GITHUB_SHA}" --title "${TITLE}" --notes-file release-notes.md --latest
+          fi
